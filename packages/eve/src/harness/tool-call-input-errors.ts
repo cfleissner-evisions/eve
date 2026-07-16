@@ -2,6 +2,78 @@ import type { ToolSet, TypedToolCall, TypedToolError } from "ai";
 
 import { resolveToolCallInputObject } from "#harness/runtime-actions.js";
 
+/**
+ * Returns true when the AI SDK marked the tool call `invalid` (typically
+ * because the model emitted unparsable JSON or targeted an unknown tool).
+ *
+ * Invalid calls have a raw-string or partial `input` payload that cannot
+ * satisfy the runtime-action contract. The AI SDK synthesizes a tool-error
+ * result for the next model step automatically; callers must skip invalid
+ * calls when projecting to `RuntimeActionRequest` values or the harness
+ * will throw on the JSON-object invariant.
+ */
+export function isInvalidToolCall(toolCall: TypedToolCall<ToolSet>): boolean {
+  return toolCall.invalid === true;
+}
+
+/**
+ * Classifies the tool calls whose input cannot satisfy the runtime-action
+ * JSON-object contract.
+ *
+ * Two flavors join `callIds`:
+ *
+ * - AI-SDK-invalid calls ({@link isInvalidToolCall}). The AI SDK synthesizes
+ *   their tool-error result itself, so they contribute no entry to
+ *   `toolErrors`.
+ * - Calls whose input parsed to a non-object (array, string, ...). eve
+ *   synthesizes a tool-error for each of these (`toolErrors`) so the model
+ *   learns why the call was dropped.
+ *
+ * Callers must exclude every id in `callIds` from runtime-action projection
+ * (input requests, pending runtime actions) — projecting them would throw on
+ * the JSON-object invariant.
+ */
+export function getInvalidToolCallInputs(input: {
+  readonly excludedToolNames?: ReadonlySet<string>;
+  readonly toolCalls: readonly TypedToolCall<ToolSet>[];
+}): {
+  readonly callIds: ReadonlySet<string>;
+  readonly toolErrors: readonly TypedToolError<ToolSet>[];
+} {
+  const callIds = new Set<string>();
+  const toolErrors: TypedToolError<ToolSet>[] = [];
+
+  for (const toolCall of input.toolCalls) {
+    if (input.excludedToolNames?.has(toolCall.toolName)) {
+      continue;
+    }
+
+    if (isInvalidToolCall(toolCall)) {
+      callIds.add(toolCall.toolCallId);
+      continue;
+    }
+
+    try {
+      resolveToolCallInputObject(toolCall.input, {
+        callId: toolCall.toolCallId,
+        toolName: toolCall.toolName,
+      });
+    } catch (error) {
+      if (!(error instanceof TypeError)) {
+        throw error;
+      }
+      callIds.add(toolCall.toolCallId);
+      toolErrors.push(createInvalidToolCallInputError({ error, toolCall }));
+    }
+  }
+
+  return { callIds, toolErrors };
+}
+
+/**
+ * Synthesizes the model-facing tool-error for a tool call whose input could
+ * not be projected to the runtime-action contract.
+ */
 export function createInvalidToolCallInputError(input: {
   readonly error: unknown;
   readonly toolCall: TypedToolCall<ToolSet>;
@@ -40,27 +112,4 @@ export function createInvalidToolCallInputError(input: {
   }
 
   return toolError as TypedToolError<ToolSet>;
-}
-
-export function getInvalidToolCallInputError(input: {
-  readonly toolCall: TypedToolCall<ToolSet>;
-}): TypedToolError<ToolSet> | undefined {
-  const { toolCall } = input;
-
-  if (toolCall.invalid === true) {
-    return undefined;
-  }
-
-  try {
-    resolveToolCallInputObject(toolCall.input, {
-      callId: toolCall.toolCallId,
-      toolName: toolCall.toolName,
-    });
-    return undefined;
-  } catch (error) {
-    if (error instanceof TypeError) {
-      return createInvalidToolCallInputError({ error, toolCall });
-    }
-    throw error;
-  }
 }

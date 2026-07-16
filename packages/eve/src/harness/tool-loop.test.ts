@@ -7052,6 +7052,82 @@ describe("createToolLoopHarness", () => {
     });
   });
 
+  it("does not emit input.requested for an invalid ask_question tool call", async () => {
+    // The AI SDK marks a tool call `invalid` when it cannot parse the model's
+    // argument JSON; `input` stays a raw string and the SDK synthesizes the
+    // tool-error result itself. The harness must exclude the call from
+    // input-request projection instead of crashing the step on the
+    // JSON-object invariant.
+    setupMockAgent({
+      content: [],
+      finishReason: "tool-calls",
+      response: {
+        messages: [
+          {
+            content: [
+              {
+                input: {},
+                toolCallId: "question-1",
+                toolName: "ask_question",
+                type: "tool-call",
+              },
+            ],
+            role: "assistant",
+          },
+          {
+            content: [
+              {
+                output: {
+                  type: "error-text",
+                  value: "AI_InvalidToolInputError: Invalid input for tool ask_question",
+                },
+                toolCallId: "question-1",
+                toolName: "ask_question",
+                type: "tool-result",
+              },
+            ],
+            role: "tool",
+          },
+        ],
+      },
+      text: "",
+      toolCalls: [
+        {
+          input: '{"prompt": "Continue?',
+          invalid: true,
+          toolCallId: "question-1",
+          toolName: "ask_question",
+          type: "tool-call",
+        },
+      ],
+      toolResults: [],
+    });
+
+    const { emit, events } = createEventCollector();
+    const runStep = createToolLoopHarness(createTestConfig("conversation", emit));
+    const session = createTestSession({
+      agent: {
+        modelReference: { id: "test-model" },
+        system: "You are a test assistant.",
+        tools: [
+          {
+            description: "Ask the user a question.",
+            name: "ask_question",
+            inputSchema: { type: "object" },
+          },
+        ],
+      },
+    });
+
+    const result = await runStep(session, { message: "Choose for me." });
+
+    // The synthesized tool-error ends the response, so the loop continues
+    // with another model step rather than parking on user input.
+    expect(typeof result.next).toBe("function");
+    expect(events.some((event) => event.type === "input.requested")).toBe(false);
+    expect(events.some((event) => event.type === "step.failed")).toBe(false);
+  });
+
   it("emits compaction.requested and compaction.completed when compaction triggers", async () => {
     vi.mocked(shouldCompact).mockReturnValue(true);
     vi.mocked(compactMessages).mockResolvedValue([

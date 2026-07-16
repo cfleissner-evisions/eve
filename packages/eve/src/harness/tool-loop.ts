@@ -14,7 +14,6 @@ import {
   ToolLoopAgent,
   type ToolSet,
   type TypedToolCall,
-  type TypedToolError,
   type TypedToolResult,
 } from "ai";
 import { isScheduleAppAuth } from "#channel/schedule-auth.js";
@@ -148,13 +147,8 @@ import {
   resolvePendingRuntimeActions,
   setPendingRuntimeActionBatch,
 } from "#harness/runtime-actions.js";
-import { getInvalidToolCallInputError } from "#harness/tool-call-input-errors.js";
-import {
-  buildStepHooks,
-  emitStepActions,
-  type HarnessStepResult,
-  isInvalidToolCall,
-} from "#harness/step-hooks.js";
+import { getInvalidToolCallInputs } from "#harness/tool-call-input-errors.js";
+import { buildStepHooks, emitStepActions, type HarnessStepResult } from "#harness/step-hooks.js";
 import {
   buildToolApproval,
   buildToolSetFromDefinitions,
@@ -950,7 +944,6 @@ export function createToolLoopHarness(config: ToolLoopHarnessConfig): StepFn {
             toolResultsByCallId.set(toolResult.toolCallId, toolResult);
           }
           return withAccumulatedResponseMessages({
-            invalidInputToolCallIds,
             responseMessages: appendMissingToolResultMessages({
               append: trailingInlineToolResultParts,
               responseMessages: accumulatedResponseMessages,
@@ -1494,7 +1487,6 @@ type ToolResultPart = Extract<ToolResponsePart, { type: "tool-result" }>;
 type StepResponseMessage = HarnessStepResult["response"]["messages"][number];
 
 function withAccumulatedResponseMessages(input: {
-  readonly invalidInputToolCallIds?: ReadonlySet<string>;
   readonly responseMessages: readonly StepResponseMessage[];
   readonly stepResult: HarnessStepResult;
   readonly toolResults?: readonly TypedToolResult<ToolSet>[];
@@ -1510,9 +1502,6 @@ function withAccumulatedResponseMessages(input: {
   return {
     content: stepResult.content,
     finishReason: stepResult.finishReason,
-    ...(input.invalidInputToolCallIds === undefined
-      ? {}
-      : { invalidInputToolCallIds: input.invalidInputToolCallIds }),
     providerMetadata: stepResult.providerMetadata,
     response: {
       ...stepResult.response,
@@ -1536,25 +1525,6 @@ function appendMissingToolResultMessages(input: {
     ...input.responseMessages,
     ...(append.length > 0 ? [{ role: "tool" as const, content: [...append] }] : []),
   ] satisfies StepResponseMessage[];
-}
-
-function getInvalidToolCallInputErrors(input: {
-  readonly toolCalls: readonly TypedToolCall<ToolSet>[];
-}): readonly TypedToolError<ToolSet>[] {
-  const errors: TypedToolError<ToolSet>[] = [];
-
-  for (const toolCall of input.toolCalls) {
-    if (toolCall.toolName === FINAL_OUTPUT_TOOL_NAME) {
-      continue;
-    }
-
-    const toolError = getInvalidToolCallInputError({ toolCall });
-    if (toolError !== undefined) {
-      errors.push(toolError);
-    }
-  }
-
-  return errors;
 }
 
 function extractToolResultCallIds(messages: readonly StepResponseMessage[]): ReadonlySet<string> {
@@ -1772,13 +1742,13 @@ async function handleStepResult(input: {
     result.finishReason !== "tool-calls" &&
     result.toolCalls.length === 0 &&
     hasEmptyDeliverySentinel(resolvedStepOutput);
-  const invalidInputToolErrors = getInvalidToolCallInputErrors({
-    toolCalls: result.toolCalls as TypedToolCall<ToolSet>[],
-  });
-  const invalidInputToolCallIds = new Set([
-    ...(result.invalidInputToolCallIds ?? []),
-    ...invalidInputToolErrors.map((toolError) => toolError.toolCallId),
-  ]);
+  // `final_output` is excluded: its input is validated against the turn's
+  // output schema, not the runtime-action contract.
+  const { callIds: invalidInputToolCallIds, toolErrors: invalidInputToolErrors } =
+    getInvalidToolCallInputs({
+      excludedToolNames: new Set([FINAL_OUTPUT_TOOL_NAME]),
+      toolCalls: result.toolCalls as TypedToolCall<ToolSet>[],
+    });
   const rawResponseMessages = emptyDelivery
     ? []
     : appendMissingToolResultMessages({
@@ -1846,7 +1816,6 @@ async function handleStepResult(input: {
     tools: config.tools,
   });
   const pendingRuntimeActions = ((result.toolCalls ?? []) as TypedToolCall<ToolSet>[])
-    .filter((toolCall) => !isInvalidToolCall(toolCall))
     .filter((toolCall) => !invalidInputToolCallIds.has(toolCall.toolCallId))
     .filter((toolCall) => config.tools.get(toolCall.toolName)?.runtimeAction !== undefined)
     .filter((toolCall) => {
